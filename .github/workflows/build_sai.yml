@@ -1,0 +1,102 @@
+name: Build Sai 3B GGUF
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag for the quantized GGUF"
+        required: true
+        default: "sai-3b-v1"
+      adapter_path:
+        description: "Path to LoRA adapter directory in repo"
+        required: true
+        default: "sai_3b_lora"
+      quant:
+        description: "GGUF quantization type"
+        required: true
+        default: "Q4_K_M"
+
+permissions:
+  contents: write
+
+jobs:
+  pack-gguf:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Verify adapter directory exists
+        run: |
+          test -f "${{ inputs.adapter_path }}/adapter_config.json" || {
+            echo "halt: missing adapter_config.json in ${{ inputs.adapter_path }}" >&2
+            exit 1
+          }
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install merge & convert dependencies
+        run: |
+          pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir transformers peft accelerate safetensors sentencepiece gguf
+
+      - name: Clone & build llama-quantize
+        run: |
+          git clone --depth 1 https://github.com/ggerganov/llama.cpp.git llama_cpp
+          cmake -B llama_cpp/build -S llama_cpp -DLLAMA_CURL=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build llama_cpp/build --target llama-quantize -j$(nproc)
+
+      - name: Merge LoRA into Qwen2.5-Coder-3B-Instruct
+        run: |
+          python3 - << 'PY'
+          import torch
+          from peft import PeftModel
+          from transformers import AutoModelForCausalLM, AutoTokenizer
+
+          base_id = "Qwen/Qwen2.5-Coder-3B-Instruct"
+          adapter = "${{ inputs.adapter_path }}"
+          out_dir = "merged_sai_3b"
+
+          tok = AutoTokenizer.from_pretrained(base_id)
+          base = AutoModelForCausalLM.from_pretrained(
+              base_id, torch_dtype=torch.float16, low_cpu_mem_usage=True
+          )
+          model = PeftModel.from_pretrained(base, adapter)
+          model = model.merge_and_unload()
+          model.save_pretrained(out_dir, safe_serialization=True)
+          tok.save_pretrained(out_dir)
+          PY
+
+      - name: Convert to F16 GGUF and quantize
+        run: |
+          mkdir -p dist
+          python3 llama_cpp/convert_hf_to_gguf.py merged_sai_3b \
+            --outtype f16 --outfile dist/sai-3b-f16.gguf
+          rm -rf merged_sai_3b
+          ./llama_cpp/build/bin/llama-quantize \
+            dist/sai-3b-f16.gguf \
+            "dist/sai-3b-${{ inputs.quant }}.gguf" \
+            "${{ inputs.quant }}"
+          rm -f dist/sai-3b-f16.gguf
+
+      - name: Split if > 2 GB and generate SHA256SUMS
+        run: |
+          cd dist
+          f="sai-3b-${{ inputs.quant }}.gguf"
+          sz=$(stat -c%s "$f")
+          if [ "$sz" -gt 2000000000 ]; then
+            split -b 1900M "$f" "${f}.part-"
+            rm -f "$f"
+          fi
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${{ inputs.release_tag }}" >/dev/null 2>&1 || \
+            gh release create "${{ inputs.release_tag }}" --title "${{ inputs.release_tag }}" --notes "Quantized pocket Sai (Qwen2.5-Coder-3B-Instruct LoRA)"
+          gh release upload "${{ inputs.release_tag }}" dist/* --clobber
