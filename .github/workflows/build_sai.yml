@@ -6,11 +6,11 @@ on:
       release_tag:
         description: "GitHub Release tag for the quantized GGUF"
         required: true
-        default: "sai-3b-v1"
-      adapter_path:
-        description: "Path to LoRA adapter directory in repo"
+        default: "sai-3b-v2"
+      adapter_release_tag:
+        description: "GitHub Release tag holding sai_3b_lora_v2.zip"
         required: true
-        default: "sai_3b_lora"
+        default: "sai-3b-v2-adapter"
       quant:
         description: "GGUF quantization type"
         required: true
@@ -23,14 +23,20 @@ jobs:
   pack-gguf:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
 
-      - name: Verify adapter directory exists
+      - name: Download and unzip LoRA adapter from release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          test -f "${{ inputs.adapter_path }}/adapter_config.json" || {
-            echo "halt: missing adapter_config.json in ${{ inputs.adapter_path }}" >&2
+          mkdir -p sai_adapter
+          gh release download "${{ inputs.adapter_release_tag }}" -p "*.zip" -D adapter_dl
+          unzip -q adapter_dl/*.zip -d sai_adapter
+          test -f sai_adapter/adapter_config.json || {
+            echo "halt: missing adapter_config.json in extracted zip" >&2
             exit 1
           }
+          ls -lh sai_adapter
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -44,7 +50,7 @@ jobs:
 
       - name: Clone & build llama-quantize
         run: |
-          git clone --depth 1 https://github.com/ggerganov/llama.cpp.git llama_cpp
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git llama_cpp
           cmake -B llama_cpp/build -S llama_cpp -DLLAMA_CURL=OFF -DCMAKE_BUILD_TYPE=Release
           cmake --build llama_cpp/build --target llama-quantize -j$(nproc)
 
@@ -56,7 +62,7 @@ jobs:
           from transformers import AutoModelForCausalLM, AutoTokenizer
 
           base_id = "Qwen/Qwen2.5-Coder-3B-Instruct"
-          adapter = "${{ inputs.adapter_path }}"
+          adapter = "sai_adapter"
           out_dir = "merged_sai_3b"
 
           tok = AutoTokenizer.from_pretrained(base_id)
@@ -98,5 +104,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "${{ inputs.release_tag }}" >/dev/null 2>&1 || \
-            gh release create "${{ inputs.release_tag }}" --title "${{ inputs.release_tag }}" --notes "Quantized pocket Sai (Qwen2.5-Coder-3B-Instruct LoRA)"
+            gh release create "${{ inputs.release_tag }}" --title "${{ inputs.release_tag }}" --notes "Quantized pocket Sai v2 (Qwen2.5-Coder-3B-Instruct LoRA)"
           gh release upload "${{ inputs.release_tag }}" dist/* --clobber
