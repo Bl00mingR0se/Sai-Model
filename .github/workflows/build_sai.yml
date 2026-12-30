@@ -23,7 +23,7 @@ jobs:
   pack-gguf:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Download and unzip LoRA adapter from release
         env:
